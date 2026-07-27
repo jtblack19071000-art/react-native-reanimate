@@ -66,6 +66,26 @@ const AnimationProgressChanges &AnimationProgressProvider::getChanges() const {
   return changes_;
 }
 
+double AnimationProgressProvider::getDuration() const {
+  return duration_;
+}
+
+double AnimationProgressProvider::getDelay() const {
+  return delay_;
+}
+
+double AnimationProgressProvider::getIterationCount() const {
+  return iterationCount_;
+}
+
+unsigned AnimationProgressProvider::getCurrentIteration() const {
+  return progress_.iteration;
+}
+
+double AnimationProgressProvider::getActiveElapsedTime(const double timestamp) const {
+  return std::max(0.0, timestamp - getStartTimestamp(timestamp));
+}
+
 double AnimationProgressProvider::getStartTimestamp(const double timestamp) const {
   // Start timestamp is the timestamp when the first animation keyframe
   // should be applied (it depends on the animation delay and the total
