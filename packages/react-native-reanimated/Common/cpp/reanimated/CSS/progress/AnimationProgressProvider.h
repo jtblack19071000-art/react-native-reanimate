@@ -63,6 +63,14 @@ class AnimationProgressProvider final : public KeyframeProgressProvider, public 
   const AnimationProgressChanges &getChanges() const;
   double getStartTimestamp(double timestamp) const;
 
+  double getDuration() const;
+  double getDelay() const;
+  double getIterationCount() const;
+  unsigned getCurrentIteration() const;
+  /// Time spent in the active phase, i.e. excluding the delay and any time the
+  /// animation was paused. Zero while the animation is still delayed.
+  double getActiveElapsedTime(double timestamp) const;
+
   void pause(double timestamp);
   void play(double timestamp);
   void update(double timestamp) override;
