@@ -17,6 +17,29 @@ enum class AnimationProgressState : std::uint8_t {
   Finished
 };
 
+/// Everything about an animation's progress that an observer can react to.
+struct AnimationProgress {
+  AnimationProgressState state = AnimationProgressState::Pending;
+  unsigned iteration = 1;
+};
+
+/// The boundaries crossed by the last progress change. Empty when the progress
+/// only advanced within its current iteration, which is the common case.
+///
+/// `didIterate` is deliberately not a count. A single update can step over
+/// several iterations at once, after a dropped frame or with a negative delay,
+/// and browsers report that as one iteration boundary rather than one per
+/// iteration stepped over.
+struct AnimationProgressChanges {
+  bool didStart{false};
+  bool didIterate{false};
+  bool didFinish{false};
+
+  bool any() const {
+    return didStart || didIterate || didFinish;
+  }
+};
+
 class AnimationProgressProvider final : public KeyframeProgressProvider, public RawProgressProvider {
  public:
   AnimationProgressProvider(
@@ -37,6 +60,7 @@ class AnimationProgressProvider final : public KeyframeProgressProvider, public 
   double getKeyframeProgress(double fromOffset, double toOffset) const override;
 
   AnimationProgressState getState() const;
+  const AnimationProgressChanges &getChanges() const;
   double getStartTimestamp(double timestamp) const;
 
   void pause(double timestamp);
@@ -53,7 +77,13 @@ class AnimationProgressProvider final : public KeyframeProgressProvider, public 
   EasingFunction easingFunction_;
   std::shared_ptr<KeyframeEasingConfigs> keyframeEasingConfigs_;
 
-  AnimationProgressState state_ = AnimationProgressState::Pending;
+  AnimationProgress progress_;
+  // The progress the changes are measured against. It survives resetProgress
+  // and never moves backwards, so replaying the progress after a settings
+  // change reports neither a restart nor iterations already reported.
+  AnimationProgress reportedProgress_;
+  AnimationProgressChanges changes_;
+
   unsigned currentIteration_ = 1;
   double previousIterationsDuration_ = 0;
   double pauseTimestamp_ = 0;
@@ -62,6 +92,7 @@ class AnimationProgressProvider final : public KeyframeProgressProvider, public 
   double getTotalPausedTime(double timestamp) const;
   bool shouldFinish(double timestamp) const;
   AnimationProgressState computeState(double timestamp) const;
+  void setProgress(AnimationProgress progress);
 
   double updateIterationProgress(double currentIterationElapsedTime);
   double applyAnimationDirection(double iterationProgress) const;

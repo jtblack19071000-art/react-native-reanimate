@@ -59,7 +59,11 @@ double AnimationProgressProvider::getKeyframeProgress(const double fromOffset, c
 }
 
 AnimationProgressState AnimationProgressProvider::getState() const {
-  return state_;
+  return progress_.state;
+}
+
+const AnimationProgressChanges &AnimationProgressProvider::getChanges() const {
+  return changes_;
 }
 
 double AnimationProgressProvider::getStartTimestamp(const double timestamp) const {
@@ -81,15 +85,31 @@ void AnimationProgressProvider::play(const double timestamp) {
 }
 
 void AnimationProgressProvider::update(const double timestamp) {
+  changes_ = {};
   RawProgressProvider::update(timestamp);
-  state_ = computeState(timestamp);
+  setProgress({computeState(timestamp), currentIteration_});
 }
 
 void AnimationProgressProvider::resetProgress() {
   RawProgressProvider::resetProgress();
   currentIteration_ = 1;
   previousIterationsDuration_ = 0;
-  state_ = AnimationProgressState::Pending;
+  progress_ = {};
+}
+
+void AnimationProgressProvider::setProgress(const AnimationProgress progress) {
+  progress_ = progress;
+
+  if (progress.state != reportedProgress_.state) {
+    changes_.didStart |= reportedProgress_.state == AnimationProgressState::Pending;
+    changes_.didFinish |= progress.state == AnimationProgressState::Finished;
+    reportedProgress_.state = progress.state;
+  }
+
+  if (progress.iteration > reportedProgress_.iteration) {
+    changes_.didIterate = true;
+    reportedProgress_.iteration = progress.iteration;
+  }
 }
 
 std::optional<double> AnimationProgressProvider::calculateRawProgress(const double timestamp) {
