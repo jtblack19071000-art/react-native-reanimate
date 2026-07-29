@@ -10,6 +10,7 @@
 #include <worklets/Tools/JSLogger.h>
 #include <worklets/Tools/JSScheduler.h>
 #include <worklets/Tools/ScriptBuffer.h>
+#include <worklets/Tools/WorkletsJSIUtils.h>
 #include <worklets/WorkletRuntime/RuntimeBindings.h>
 #include <worklets/WorkletRuntime/RuntimeData.h>
 
@@ -35,6 +36,9 @@ concept RuntimeCallable = requires(TCallable &&callable, jsi::Runtime &rt) {
   { callable(rt) };
 } || ImplicitlySerializableCallable<TCallable>;
 
+template <typename TResult>
+concept SyncCallResult = std::is_same_v<TResult, jsi::Value> || std::is_same_v<TResult, std::shared_ptr<Serializable>>;
+
 /**
  * Forward declaration to avoid circular dependencies.
  */
@@ -42,105 +46,155 @@ class JSIWorkletsModuleProxy;
 
 class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_this<WorkletRuntime> {
  public:
+  /**
+   * Schedules a JSI function for asynchronous execution.
+   *
+   * Both the Worklets and Hermes microtask queues are drained after the
+   * function completes.
+   */
   void schedule(jsi::Function &&function) const;
+
+  /**
+   * Schedules a serialized worklet for asynchronous execution.
+   *
+   * Both the Worklets and Hermes microtask queues are drained after the
+   * worklet completes.
+   */
   void schedule(std::shared_ptr<SerializableWorklet> worklet) const;
 #ifndef NDEBUG
+  /**
+   * Schedules a serialized worklet for asynchronous execution with stack
+   * metadata.
+   *
+   * Both the Worklets and Hermes microtask queues are drained after the
+   * worklet completes.
+   */
   void schedule(std::shared_ptr<SerializableWorklet> worklet, std::optional<std::string> scheduleStack) const;
 #endif // NDEBUG
+
+  /**
+   * Schedules a non-JSI job for asynchronous execution.
+   *
+   * This overload does not execute JavaScript and therefore does not drain
+   * microtasks.
+   */
   void schedule(std::function<void()> job) const;
+
+  /**
+   * Schedules a runtime callback for asynchronous execution.
+   *
+   * Both the Worklets and Hermes microtask queues are drained after the
+   * callback completes.
+   */
   void schedule(std::function<void(jsi::Runtime &)> job) const;
 
-  /* #region runSync */
-
-  template <RuntimeCallable TCallable, typename... Args>
-  std::invoke_result_t<TCallable, Args...> runSync(TCallable &&callable, Args &&...args) const;
+  /**
+   * Executes a JSI function synchronously on the worklet runtime.
+   *
+   * This method does not drain either the Worklets or Hermes microtask queues.
+   * The caller is responsible for invoking `drainMicrotasks()` when needed.
+   */
   template <typename... Args>
   jsi::Value runSync(const jsi::Function &function, Args &&...args) const {
 #ifndef NDEBUG
-    return callGuarded(function, std::nullopt, std::forward<Args>(args)...);
+    return callGuarded(function, std::forward<Args>(args)...);
 #else
     return function.call(*runtime_, args...);
 #endif // NDEBUG
   }
-  template <typename... Args>
-  jsi::Value runSync(const std::shared_ptr<SerializableWorklet> &worklet, Args &&...args) const {
-#ifndef NDEBUG
-    return runSyncWithStack(worklet, std::nullopt, std::forward<Args>(args)...);
-#else
-    jsi::Runtime &rt = *runtime_;
-    auto function = worklet->toJSValue(rt).asObject(rt).asFunction(rt);
-    return function.call(rt, args...);
-#endif // NDEBUG
-  }
-#ifndef NDEBUG
-  template <typename... Args>
-  jsi::Value runSyncWithStack(
+
+  /**
+   * Executes a serialized worklet synchronously on the worklet runtime.
+   *
+   * In debug builds `scheduleStack` is attached to the guarded call so an
+   * exception thrown by the worklet can be reported with the JS call site that
+   * scheduled it; in release builds it is ignored.
+   *
+   * This method does not drain either the Worklets or Hermes microtask queues.
+   * The caller is responsible for invoking `drainMicrotasks()` when needed.
+   */
+  template <SyncCallResult TResult = jsi::Value, typename... Args>
+  TResult runSyncWithStack(
       const std::shared_ptr<SerializableWorklet> &worklet,
       const std::optional<std::string> &scheduleStack,
       Args &&...args) const {
     jsi::Runtime &rt = *runtime_;
-    auto function = worklet->toJSValue(rt).asObject(rt).asFunction(rt);
-    return callGuarded(function, scheduleStack, std::forward<Args>(args)...);
-  }
+    auto function = worklet->toJSValue(rt).getObject(rt).getFunction(rt);
+#ifndef NDEBUG
+    auto result = callGuardedWithStack(function, scheduleStack, std::forward<Args>(args)...);
+#else
+    (void)scheduleStack;
+    auto result = function.call(rt, args...);
 #endif // NDEBUG
+    if constexpr (std::is_same_v<TResult, std::shared_ptr<Serializable>>) {
+      return extractSerializableOrThrow(rt, result);
+    } else {
+      return result;
+    }
+  }
+
+  /**
+   * Executes a serialized worklet synchronously on the worklet runtime.
+   *
+   * This method does not drain either the Worklets or Hermes microtask queues.
+   * The caller is responsible for invoking `drainMicrotasks()` when needed.
+   */
+  template <SyncCallResult TResult = jsi::Value, typename... Args>
+  TResult runSync(const std::shared_ptr<SerializableWorklet> &worklet, Args &&...args) const {
+    return runSyncWithStack<TResult>(worklet, std::nullopt, std::forward<Args>(args)...);
+  }
+
   template <RuntimeCallable TCallable>
   std::invoke_result_t<TCallable, jsi::Runtime &> runSync(TCallable &&job) const {
-    jsi::Runtime &rt = getJSIRuntime();
     auto lock = acquireRuntimeLock();
+    jsi::Runtime &rt = getJSIRuntime();
     return job(rt);
   }
 
-  /* #endregion */
-
-  void callMicrotasks() const;
-
-  /* #region runSyncSerialized */
-
-  template <ImplicitlySerializableCallable TCallable, typename... Args>
-  std::shared_ptr<Serializable> runSyncSerialized(TCallable &&callable, Args &&...args) const;
-  template <typename... Args>
-  std::shared_ptr<Serializable> runSyncSerialized(const jsi::Function &function, Args &&...args) const {
-    jsi::Runtime &rt = getJSIRuntime();
+  /**
+   * Executes a serialized worklet synchronously and drains microtasks before
+   * releasing the runtime lock.
+   */
+  template <SyncCallResult TResult = jsi::Value, typename... Args>
+  TResult runSyncAndDrainMicrotasks(const std::shared_ptr<SerializableWorklet> &worklet, Args &&...args) const {
     auto lock = acquireRuntimeLock();
-    auto result = runSync(function, std::forward<Args>(args)...);
-    auto serializableResult = extractSerializableOrThrow(
-        rt,
-        result,
-        "[Worklets] Function passed to `runSyncSerialized`"
-        "must return a value serialized with `createSerializable`.");
-    return serializableResult;
+    auto result = runSync<TResult>(worklet, std::forward<Args>(args)...);
+    drainMicrotasks();
+    return result;
   }
-#ifndef NDEBUG
+
+  /**
+   * Executes a callable or JSI function synchronously and drains microtasks
+   * before releasing the runtime lock.
+   */
   template <typename... Args>
-  std::shared_ptr<Serializable> runSyncSerializedWithStack(
+  auto runSyncAndDrainMicrotasks(Args &&...args) const {
+    auto lock = acquireRuntimeLock();
+    using Result = decltype(runSync(std::forward<Args>(args)...));
+    if constexpr (std::is_void_v<Result>) {
+      runSync(std::forward<Args>(args)...);
+      drainMicrotasks();
+    } else {
+      auto result = runSync(std::forward<Args>(args)...);
+      drainMicrotasks();
+      return result;
+    }
+  }
+
+  /**
+   * Executes a serialized worklet synchronously with scheduling stack metadata
+   * and drains microtasks before releasing the runtime lock.
+   */
+  template <SyncCallResult TResult = jsi::Value, typename... Args>
+  TResult runSyncWithStackAndDrainMicrotasks(
       const std::shared_ptr<SerializableWorklet> &worklet,
       const std::optional<std::string> &scheduleStack,
       Args &&...args) const {
-    jsi::Runtime &rt = getJSIRuntime();
     auto lock = acquireRuntimeLock();
-    auto result = runSyncWithStack(worklet, scheduleStack, std::forward<Args>(args)...);
-    auto serializableResult = extractSerializableOrThrow(
-        rt,
-        result,
-        "[Worklets] Worklet passed to `runSyncSerialized`"
-        "must return a value serialized with `createSerializable`.");
-    return serializableResult;
+    auto result = runSyncWithStack<TResult>(worklet, scheduleStack, std::forward<Args>(args)...);
+    drainMicrotasks();
+    return result;
   }
-#endif // NDEBUG
-  template <typename... Args>
-  std::shared_ptr<Serializable> runSyncSerialized(const std::shared_ptr<SerializableWorklet> &worklet, Args &&...args)
-      const {
-    jsi::Runtime &rt = getJSIRuntime();
-    auto lock = acquireRuntimeLock();
-    auto result = runSync(worklet, std::forward<Args>(args)...);
-    auto serializableResult = extractSerializableOrThrow(
-        rt,
-        result,
-        "[Worklets] Worklet passed to `runSyncSerialized`"
-        "must return a value serialized with `createSerializable`.");
-    return serializableResult;
-  }
-  /* #endregion */
 
   jsi::Value get(jsi::Runtime &rt, const jsi::PropNameID &propName) override;
 
@@ -176,27 +230,6 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
 
   void init(const std::shared_ptr<JSIWorkletsModuleProxy> &jsiWorkletsModuleProxy);
 
-  /* #region deprecated */
-
-  /** @deprecated Use `runSync` instead. */
-  template <typename... Args>
-  jsi::Value runGuarded(const std::shared_ptr<SerializableWorklet> &worklet, Args &&...args) const {
-    return runSync(worklet, std::forward<Args>(args)...);
-  }
-
-  /** @deprecated Use `schedule` instead. */
-  void runAsyncGuarded(const std::shared_ptr<SerializableWorklet> &worklet);
-
-  /** @deprecated Use `runSyncSerialized` and extract to `jsi::Value` with
-   * `extractSerializableOrThrow` instead. */
-  jsi::Value executeSync(jsi::Runtime &rt, const jsi::Value &worklet) const;
-  /** @deprecated Use `runSync` instead. */
-  jsi::Value executeSync(std::function<jsi::Value(jsi::Runtime &)> &&job) const;
-  /** @deprecated Use `runSync` instead. */
-  jsi::Value executeSync(const std::function<jsi::Value(jsi::Runtime &)> &job) const;
-
-  /* #endregion */
-
   /**
    * Retrieves a weak reference to the WorkletRuntime associated with the
    * provided jsi::Runtime.
@@ -208,13 +241,21 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
   static std::weak_ptr<WorkletRuntime> getWeakRuntimeFromJSIRuntime(jsi::Runtime &rt);
 
  private:
+  void drainMicrotasks() const {
+    runSync([](jsi::Runtime &rt) { jsi_utils::drainMicrotasks(rt); });
+  }
+
 #ifndef NDEBUG
-  // Wraps the provided function in a try/catch so an exception thrown on the
-  // worklet runtime can be reported on the RN Runtime LogBox with a
-  // stack pointing back to the JS call site that scheduled the worklet.
+  /**
+   * Wraps the provided function in a try/catch so an exception thrown on the
+   * worklet runtime can be reported on the RN Runtime LogBox with a
+   * stack pointing back to the JS call site that scheduled the worklet.
+   */
   template <typename... Args>
-  jsi::Value callGuarded(const jsi::Function &function, const std::optional<std::string> &scheduleStack, Args &&...args)
-      const {
+  jsi::Value callGuardedWithStack(
+      const jsi::Function &function,
+      const std::optional<std::string> &scheduleStack,
+      Args &&...args) const {
     auto &rt = *runtime_;
     try {
       return function.call(rt, args...);
@@ -222,6 +263,15 @@ class WorkletRuntime : public jsi::HostObject, public std::enable_shared_from_th
       JSLogger::handleJSError(jsScheduler_, rt, name_, e, scheduleStack);
       return jsi::Value::undefined();
     }
+  }
+
+  /**
+   * Wraps the provided function in a try/catch, reporting any exception without a
+   * scheduling stack.
+   */
+  template <typename... Args>
+  jsi::Value callGuarded(const jsi::Function &function, Args &&...args) const {
+    return callGuardedWithStack(function, std::nullopt, std::forward<Args>(args)...);
   }
 #endif // NDEBUG
 
